@@ -59,7 +59,8 @@ class Full(nn.Module):
 
 
 model = Full().eval()
-model.net.load_state_dict(torch.load(args.weights, map_location="cpu")["weight"])
+# weights_only: checkpoints come from Google Drive; never unpickle arbitrary objects.
+model.net.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True)["weight"])
 
 axes = {2: "h", 3: "w"}
 with torch.no_grad():

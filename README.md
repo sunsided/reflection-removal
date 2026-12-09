@@ -87,6 +87,21 @@ The network runs at `--model-size` (default 512 px on the long side) and needs a
 2.3-3.2 GB of memory and 35-80 s on a 16-core CPU at that size. `--labels` and `--model` can be
 combined: your strokes override the network where they disagree.
 
+DSRNet (Hu & Guo, ICCV 2023) works too: export it with
+[`tools/export_dsrnet_onnx.py`](tools/export_dsrnet_onnx.py), same licence situation. Compared on
+three shop- and car-window photos (no ground truth, so only indicative):
+
+| | DExNet | DSRNet-L |
+|---|---|---|
+| ONNX size | 87 MB | 518 MB |
+| `--model` run, 512 px, 16 cores | 38-61 s, 2.3-3.2 GB | 28-32 s, 2.8-2.9 GB |
+| Portrait behind a window | removes the reflected bars | the same |
+| Shop window with reflected street | labels and removes the reflected edges | finds almost no reflection edges; its R is a blotchy colour cast |
+| Strong, sharp shop-window reflection | no separation | no separation |
+
+DExNet is the default recommendation. DSRNet-L "nature" separated less than DSRNet-L, and
+DSRNet-S (38 MB, about 2x faster) showed the same blotchy R.
+
 ## Parameters
 
 | Flag | Default | Meaning |
@@ -214,7 +229,8 @@ reflection-removal/
 │           ├── main.rs        # CLI, image I/O
 │           └── model.rs       # ONNX network inference (ort)
 └── tools/
-    └── export_dexnet_onnx.py  # DExNet + VGG-19 hypercolumn -> one ONNX file
+    ├── export_dexnet_onnx.py  # DExNet + VGG-19 hypercolumn -> one ONNX file
+    └── export_dsrnet_onnx.py  # DSRNet + VGG-19 features -> one ONNX file
 ```
 
 ## Tests
