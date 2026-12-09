@@ -12,3 +12,5 @@ reflection-removal-core = { path = "../core" }
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1"
+# Pinned: ort 2.x is still a release candidate and changes API between rcs.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24"] }

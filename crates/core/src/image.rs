@@ -74,38 +74,7 @@ pub fn grad_y(f: &[f32], width: usize, height: usize) -> Vec<f32> {
     out
 }
 
-/// True adjoint of grad_x: (Dxᵀ g)[x] = g[x-1] - g[x], with g[-1]=0 and g[W-1] excluded.
-/// The forward-diff operator has a zero row at x=W-1, so its adjoint must not read g[W-1].
-pub fn div_x(gx: &[f32], width: usize, height: usize) -> Vec<f32> {
-    let n = width * height;
-    let mut out = vec![0.0f32; n];
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let prev = if x > 0 { gx[row + x - 1] } else { 0.0 };
-            let curr = if x < width - 1 { gx[row + x] } else { 0.0 };
-            out[row + x] = prev - curr;
-        }
-    }
-    out
-}
-
-/// True adjoint of grad_y: (Dyᵀ g)[y] = g[y-1] - g[y], with g[-1]=0 and g[H-1] excluded.
-pub fn div_y(gy: &[f32], width: usize, height: usize) -> Vec<f32> {
-    let n = width * height;
-    let mut out = vec![0.0f32; n];
-    for y in 0..height {
-        for x in 0..width {
-            let i = y * width + x;
-            let prev = if y > 0 { gy[i - width] } else { 0.0 };
-            let curr = if y < height - 1 { gy[i] } else { 0.0 };
-            out[i] = prev - curr;
-        }
-    }
-    out
-}
-
-/// Separable box blur (clamp boundary). Three passes approximates a Gaussian.
+/// Separable box blur (clamp boundary), one horizontal and one vertical pass.
 pub fn box_blur(f: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
     let n = (2 * radius + 1) as f32;
     let r = radius as isize;
@@ -185,21 +154,6 @@ mod tests {
         let gy = grad_y(&f, 4, 4);
         assert!(gx.iter().all(|&v| v == 0.0));
         assert!(gy.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn adjoint_consistency() {
-        // <Dx f, g> == <f, Dxᵀ g> for random-ish data
-        let w = 5;
-        let h = 4;
-        let f: Vec<f32> = (0..w * h).map(|i| i as f32 * 0.1).collect();
-        let g: Vec<f32> = (0..w * h).map(|i| (i as f32 * 0.07 + 1.0).sin()).collect();
-        let df = grad_x(&f, w, h);
-        let dtg = div_x(&g, w, h);
-        let lhs: f32 = df.iter().zip(g.iter()).map(|(a, b)| a * b).sum();
-        let rhs: f32 = f.iter().zip(dtg.iter()).map(|(a, b)| a * b).sum();
-        // div_x is the true adjoint: <Dx f, g> == <f, Dxᵀ g>
-        assert!((lhs - rhs).abs() < 1e-4, "lhs={lhs} rhs={rhs}");
     }
 
     #[test]

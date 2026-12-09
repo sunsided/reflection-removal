@@ -1,2 +1,5 @@
 /target
 *.png
+test-data/
+*.onnx
+*.pt

@@ -1,10 +1,12 @@
+mod model;
+
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use image::{DynamicImage, ImageBuffer, Rgb};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader, Rgb, Rgb32FImage};
 use reflection_removal_core::{
-    linear_to_srgb, separate, srgb_to_linear, ImageF32, SeparationParams,
+    linear_to_srgb, separate, srgb_to_linear, EdgeLabels, Guide, ImageF32, SeparationParams,
 };
 
 #[derive(Parser)]
@@ -29,7 +31,7 @@ struct Args {
     #[arg(long, default_value_t = 2.0)]
     lambda_r: f32,
 
-    /// Edge exclusion penalty (scale: ~1 suppresses ~30% at |∇|=0.3)
+    /// Edge exclusion penalty (scale: 1 makes a T edge 30% costlier where R has |∇|=0.3)
     #[arg(long, default_value_t = 1.0)]
     lambda_excl: f32,
 
@@ -37,8 +39,8 @@ struct Args {
     #[arg(long, default_value_t = 0.3)]
     lambda_smooth: f32,
 
-    /// Data fidelity weight ||T-I||². Keeps T anchored to input. Increase to preserve scene, decrease for more aggressive separation.
-    #[arg(long, default_value_t = 0.5)]
+    /// Data fidelity weight ||T-I||². Above ~0.05 it keeps T close to the input and overrides labels.
+    #[arg(long, default_value_t = 0.01)]
     lambda_data: f32,
 
     /// Outer IRLS iterations
@@ -57,25 +59,51 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     init_blur_radius: usize,
 
+    /// Edge label mask, same size as the input: paint scene edges green and reflection
+    /// edges red on a black background.
+    #[arg(long)]
+    labels: Option<PathBuf>,
+
+    /// ONNX separation network (see tools/export_dexnet_onnx.py). Its result labels the edges
+    /// for the full-resolution solve; --labels strokes override it where given.
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Long side, in pixels, the network runs at. Memory grows with its square.
+    #[arg(long, default_value_t = 512)]
+    model_size: u32,
+
+    /// Weight of edge labels from --labels and --model
+    #[arg(long, default_value_t = 1000.0)]
+    lambda_label: f32,
+
+    /// Pull toward the --model transmission; carries haze and other flat-area reflection
+    #[arg(long, default_value_t = 2.0)]
+    lambda_prior: f32,
+
     /// Print per-iteration diagnostics
     #[arg(short, long)]
     verbose: bool,
 }
 
-fn load_linear(path: &Path) -> Result<ImageF32> {
-    let img = image::open(path)
+/// Load an image as sRGB f32 in [0, 1], upright (EXIF orientation applied).
+fn load_srgb(path: &Path) -> Result<Rgb32FImage> {
+    let open = || -> image::ImageResult<DynamicImage> {
+        let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        // Phones store rotation in EXIF instead of rotating pixels; apply it here.
+        let orientation = decoder.orientation()?;
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        Ok(img)
+    };
+    Ok(open()
         .with_context(|| format!("failed to open {}", path.display()))?
-        .into_rgb32f();
+        .into_rgb32f())
+}
 
-    let width = img.width() as usize;
-    let height = img.height() as usize;
-    let raw = img.into_raw(); // f32 sRGB, layout [r,g,b, r,g,b, ...]
-
-    // The `image` crate's into_rgb32f() returns values in [0,1] but in sRGB
-    // gamma space (it does NOT linearize). Linearize now.
-    let linear: Vec<f32> = raw.iter().map(|&v| srgb_to_linear(v)).collect();
-
-    Ok(ImageF32::from_data(width, height, linear))
+fn to_image_f32(img: Rgb32FImage, map: impl Fn(f32) -> f32) -> ImageF32 {
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    ImageF32::from_data(width, height, img.into_raw().into_iter().map(map).collect())
 }
 
 fn save_linear_as_srgb(img: &ImageF32, path: &Path) -> Result<()> {
@@ -109,15 +137,17 @@ fn default_output(input: &Path, suffix: &str) -> PathBuf {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    if !args.input.exists() {
-        bail!("input file not found: {}", args.input.display());
-    }
+    // Zero epsilon divides by zero in flat regions; lambda_data <= 0 makes the system singular.
+    ensure!(args.epsilon > 0.0, "--epsilon must be > 0");
+    ensure!(args.lambda_data > 0.0, "--lambda-data must be > 0");
+    ensure!(args.lambda_prior >= 0.0 && args.lambda_label >= 0.0, "lambdas must be >= 0");
 
     if args.verbose {
         eprintln!("loading {}", args.input.display());
     }
 
-    let image = load_linear(&args.input)?;
+    let srgb = load_srgb(&args.input)?;
+    let image = to_image_f32(srgb.clone(), srgb_to_linear);
 
     if args.verbose {
         eprintln!("image: {}x{}", image.width, image.height);
@@ -133,14 +163,43 @@ fn main() -> Result<()> {
         iterations: args.iterations,
         inner_iters: args.inner_iters,
         epsilon: args.epsilon,
+        lambda_label: args.lambda_label,
+        lambda_prior: args.lambda_prior,
         verbose: args.verbose,
     };
+
+    let mut labels = None;
+    let mut prior = None;
+    if let Some(path) = &args.model {
+        if args.verbose {
+            eprintln!("running model {} at {} px...", path.display(), args.model_size);
+        }
+        let (t, r) = model::separate_rough(path, &srgb, args.model_size)?;
+        labels = Some(EdgeLabels::from_layers(&t, &r));
+        prior = Some(t);
+    }
+    if let Some(path) = &args.labels {
+        let mask = load_srgb(path)?;
+        ensure!(
+            mask.dimensions() == srgb.dimensions(),
+            "label mask {} is {:?}, input is {:?}",
+            path.display(),
+            mask.dimensions(),
+            srgb.dimensions()
+        );
+        let painted = EdgeLabels::from_mask(&to_image_f32(mask, |v| v));
+        match &mut labels {
+            Some(l) => l.overlay(&painted),
+            None => labels = Some(painted),
+        }
+    }
 
     if args.verbose {
         eprintln!("separating...");
     }
 
-    let result = separate(&image, &params);
+    let guide = Guide { labels: labels.as_ref(), transmission: prior.as_ref() };
+    let result = separate(&image, &params, guide);
 
     let out_path = args
         .output
